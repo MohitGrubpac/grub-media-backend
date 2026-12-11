@@ -71,6 +71,24 @@ export class CreativeScheduleSummaryDto {
   @Expose()
   end_date!: Date;
 
+  @ApiPropertyOptional({
+    description: 'Recurring daily display window start (HH:mm)',
+    nullable: true,
+  })
+  @Expose()
+  time_slot_start!: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Recurring daily display window end (HH:mm)',
+    nullable: true,
+  })
+  @Expose()
+  time_slot_end!: string | null;
+
+  @ApiPropertyOptional({ description: 'Derived daily display window', nullable: true })
+  @Expose()
+  time_range!: string | null;
+
   @ApiPropertyOptional({ nullable: true })
   @Expose()
   address_text!: string | null;
@@ -83,9 +101,9 @@ export class CreativeScheduleSummaryDto {
   @Expose()
   zone_name!: string | null;
 
-  @ApiPropertyOptional({ description: 'Coverage radius in km for map display', nullable: true })
+  @ApiPropertyOptional({ description: 'Coverage radius in metres for map display', nullable: true })
   @Expose()
-  radius_km!: number | null;
+  radius_m!: number | null;
 
   @ApiPropertyOptional({ description: 'WKT site location (where the ad will run)', nullable: true })
   @Expose()
@@ -105,6 +123,10 @@ export class ReviewActionResponseDto {
   @Expose()
   comments!: string | null;
 
+  @ApiPropertyOptional({ description: 'Structured decision reason', nullable: true })
+  @Expose()
+  reason!: string | null;
+
   @ApiProperty()
   @Expose()
   actor_id!: string;
@@ -112,6 +134,10 @@ export class ReviewActionResponseDto {
   @ApiPropertyOptional({ description: 'Resolved display name of the actor', nullable: true })
   @Expose()
   actor_name!: string | null;
+
+  @ApiPropertyOptional({ description: 'Actor profile logo/avatar URL', nullable: true })
+  @Expose()
+  logo!: string | null;
 
   @ApiProperty()
   @Expose()
@@ -139,6 +165,10 @@ export class CreativeVersionResponseDto {
   @Expose()
   media_name?: string | null;
 
+  @ApiPropertyOptional({ description: 'Uploaded file size in bytes', nullable: true })
+  @Expose()
+  file_size_bytes!: number | null;
+
   @ApiProperty({ enum: ReviewStatus })
   @Expose()
   status!: ReviewStatus;
@@ -153,6 +183,13 @@ export class CreativeVersionResponseDto {
   })
   @Expose()
   created_by_name!: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Profile logo/avatar URL of the uploader, when available',
+    nullable: true,
+  })
+  @Expose()
+  created_by_logo!: string | null;
 
   @ApiProperty()
   @Expose()

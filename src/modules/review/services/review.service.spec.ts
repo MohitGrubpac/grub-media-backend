@@ -298,6 +298,57 @@ describe('CreativeService.createCreative', () => {
     ).rejects.toThrow(NotFoundException);
   });
 
+  it('replays the existing creative for a repeated external ref', async () => {
+    const { service, brand, creative, creativeVersion } = makeDeps();
+    brand.findUnique.mockResolvedValue(brandRow);
+    creative.findUnique.mockResolvedValue({
+      ...creativeRow,
+      externalRefId: 'EXT-1',
+      brand: brandRow,
+      versions: [{ ...versionRow, status: 'ON_HOLD', actions: [], adverts: [] }],
+    });
+
+    const result = await service.createCreative(
+      { brand_id: 'brand1', creative_name: 'Festive Ad', external_ref_id: ' EXT-1 ' },
+      'u1',
+    );
+
+    expect(creative.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { brandId_externalRefId: { brandId: 'brand1', externalRefId: 'EXT-1' } },
+      }),
+    );
+    expect(creative.create).not.toHaveBeenCalled();
+    expect(creativeVersion.create).not.toHaveBeenCalled();
+    expect(result.id).toBe('c1');
+    expect(result.latest_version?.status).toBe('ON_HOLD');
+  });
+
+  it('replays the winning row when a concurrent create hits the unique ref', async () => {
+    const { service, brand, creative } = makeDeps();
+    brand.findUnique.mockResolvedValue(brandRow);
+    creative.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      ...creativeRow,
+      externalRefId: 'EXT-1',
+      brand: brandRow,
+      versions: [],
+    });
+    creative.create.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: '6.19.3',
+      }),
+    );
+
+    const result = await service.createCreative(
+      { brand_id: 'brand1', creative_name: 'Festive Ad', external_ref_id: 'EXT-1' },
+      'u1',
+    );
+
+    expect(creative.create).toHaveBeenCalledTimes(1);
+    expect(result.id).toBe('c1');
+  });
+
   it('creates the thread alone without initial_version', async () => {
     const { service, brand, creative, creativeVersion } = makeDeps();
     brand.findUnique.mockResolvedValue(brandRow);
@@ -320,10 +371,14 @@ describe('CreativeService.createCreative', () => {
       {
         brand_id: 'brand1',
         creative_name: 'Festive Ad',
+        external_ref_id: ' EXT-2 ',
         initial_version: { media_url: 's3://b/a.png', media_type: 'Image' },
       },
       'u1',
     );
+    expect(creative.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ externalRefId: 'EXT-2' }),
+    });
     expect(creativeVersion.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ versionNumber: 1, status: 'PENDING', createdBy: 'u1' }),
@@ -346,7 +401,7 @@ describe('CreativeService.createCreative', () => {
       address_text: 'MG Road',
       city_name: null,
       zone_name: null,
-      radius_km: 2.5,
+      radius_m: 2500,
       location: null,
     });
 
@@ -360,18 +415,18 @@ describe('CreativeService.createCreative', () => {
           lng: 77.5946,
           start_date: new Date('2026-11-01T00:00:00Z'),
           end_date: new Date('2026-11-30T00:00:00Z'),
-          radius: 2.5,
+          radius: 2500,
         },
       },
       'u1',
     );
 
     expect(adverts.scheduleVersion).toHaveBeenCalledWith(
-      expect.objectContaining({ lat: 12.9716, radius: 2.5 }),
+      expect.objectContaining({ lat: 12.9716, radius: 2500 }),
       'u1',
     );
     expect(result.schedules).toHaveLength(1);
-    expect(result.schedules?.[0]).toMatchObject({ advert_id: 'a1', radius_km: 2.5 });
+    expect(result.schedules?.[0]).toMatchObject({ advert_id: 'a1', radius_m: 2500 });
   });
 
   it('rejects a schedule without initial_version', async () => {
@@ -518,7 +573,7 @@ describe('CreativeService.takeAction', () => {
     ).rejects.toThrow(ConflictException);
   });
 
-  it('rejects REJECT without comments', async () => {
+  it('rejects REJECT without a reason', async () => {
     const { service, creativeVersion } = makeDeps();
     creativeVersion.findUnique.mockResolvedValue(versionRow);
 
@@ -542,7 +597,11 @@ describe('CreativeService.takeAction', () => {
     creativeVersion.update.mockResolvedValue({ ...versionRow, status: 'REJECTED' });
     advert.findMany.mockResolvedValue([{ id: 'a1' }, { id: 'a2' }]);
 
-    await service.takeAction('v1', { action: 'REJECT', comments: 'Misleading claim' }, 'reviewer1');
+    await service.takeAction(
+      'v1',
+      { action: 'REJECT', comments: 'Misleading claim', reason: 'NON_COMPLIANT' },
+      'reviewer1',
+    );
 
     expect(reviewAction.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -594,7 +653,20 @@ describe('CreativeService.takeAction', () => {
         },
       ],
     });
-    user.findMany.mockResolvedValue([{ id: 'reviewer1', firstName: 'Rita', lastName: 'Reviewer' }]);
+    user.findMany.mockResolvedValue([
+      {
+        id: 'reviewer1',
+        firstName: 'Rita',
+        lastName: 'Reviewer',
+        avatarUrl: 'https://cdn.example.com/rita.png',
+      },
+      {
+        id: 'user1',
+        firstName: 'Uma',
+        lastName: 'Uploader',
+        avatarUrl: 'https://cdn.example.com/uma.png',
+      },
+    ]);
 
     const result = await service.takeAction(
       'v1',
@@ -606,9 +678,19 @@ describe('CreativeService.takeAction', () => {
       where: { id: 'v1' },
       include: { actions: { orderBy: { createdAt: 'asc' } } },
     });
-    expect(result.latest_action).toMatchObject({ action: 'APPROVE', actor_name: 'Rita Reviewer' });
+    expect(result.latest_action).toMatchObject({
+      action: 'APPROVE',
+      actor_name: 'Rita Reviewer',
+      logo: 'https://cdn.example.com/rita.png',
+    });
+    expect(result.created_by_name).toBe('Uma Uploader');
+    expect(result.created_by_logo).toBe('https://cdn.example.com/uma.png');
     expect(result.actions).toHaveLength(1);
-    expect(result.actions?.[0]).toMatchObject({ action: 'APPROVE', comments: 'Compliant' });
+    expect(result.actions?.[0]).toMatchObject({
+      action: 'APPROVE',
+      comments: 'Compliant',
+      logo: 'https://cdn.example.com/rita.png',
+    });
   });
 
   it('writes the audit-trail row for every decision', async () => {
@@ -635,7 +717,11 @@ describe('CreativeService.takeAction', () => {
     creativeVersion.findUnique.mockResolvedValue({ ...versionRow, status: 'APPROVED' });
 
     await expect(
-      service.takeAction('v1', { action: 'REJECT', comments: 'late' }, 'reviewer1'),
+      service.takeAction(
+        'v1',
+        { action: 'REJECT', comments: 'late', reason: 'NON_COMPLIANT' },
+        'reviewer1',
+      ),
     ).rejects.toThrow(ConflictException);
   });
 
@@ -801,7 +887,7 @@ describe('CreativeService.getCreative', () => {
               endDate: new Date('2026-11-30T00:00:00Z'),
               cityName: 'Bengaluru',
               zoneName: 'Central',
-              radiusKm: 2.5,
+              radiusM: 2500,
             },
           ],
         },
@@ -828,7 +914,7 @@ describe('CreativeService.getCreative', () => {
     expect(result.versions).toHaveLength(1);
     expect(result.agency).toMatchObject({ agency_name: 'Test Agency', city: 'Bengaluru' });
     expect(result.schedules).toHaveLength(1);
-    expect(result.schedules?.[0]).toMatchObject({ advert_id: 'a1', radius_km: 2.5 });
+    expect(result.schedules?.[0]).toMatchObject({ advert_id: 'a1', radius_m: 2500 });
     expect(result.brand.flagged_by).toBe('Riya Sharma');
     expect(result.last_viewed_by).toBe('Aarav Mehta');
     expect(result.viewed_minutes_ago).toBe(0);
@@ -851,7 +937,7 @@ describe('CreativeService.getCreative', () => {
       endDate: new Date('2026-11-30T00:00:00Z'),
       cityName: city,
       zoneName: null,
-      radiusKm: null,
+      radiusM: null,
     });
     creative.findUnique.mockResolvedValue({
       ...creativeRow,
@@ -1086,6 +1172,137 @@ describe('filterOptions', () => {
     const { service } = makeDeps();
     const result = await service.filterOptions();
     expect(result).toEqual({ locations: [], actioners: [], geo: {} });
+  });
+});
+
+describe('CreativeService.bulkAction (multi-select bulk review)', () => {
+  const approvedRow = { ...versionRow, id: 'v2', status: 'APPROVED' };
+
+  it('validates the shared action once before writing anything', async () => {
+    const { service, creativeVersion } = makeDeps();
+
+    await expect(
+      service.bulkAction({ action: 'REJECT', version_ids: ['v1', 'v2'] }, 'reviewer1'),
+    ).rejects.toThrow(BadRequestException);
+
+    // No version was even probed: the batch fails fast with zero reads/writes.
+    expect(creativeVersion.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('applies the decision per version through the standard single path', async () => {
+    const { service, creativeVersion, reviewAction, outbox, client } = makeDeps();
+    // Both versions are applicable: fresh, PENDING rows.
+    creativeVersion.findUnique.mockImplementation((args: { where: { id: string } }) =>
+      Promise.resolve({ ...versionRow, id: args.where.id }),
+    );
+    creativeVersion.update
+      .mockResolvedValueOnce({ ...versionRow, status: 'APPROVED' })
+      .mockResolvedValueOnce({ ...versionRow, id: 'v2', status: 'APPROVED' });
+    client.creativeVersion.findUniqueOrThrow.mockImplementation((args: { where: { id: string } }) =>
+      Promise.resolve({ ...versionRow, id: args.where.id, status: 'APPROVED', actions: [] }),
+    );
+
+    const result = await service.bulkAction(
+      {
+        action: 'APPROVE',
+        comments: 'Bulk approved',
+        version_ids: ['v1', 'v2'],
+      },
+      'reviewer1',
+    );
+
+    expect(result.applied).toEqual([
+      { version_id: 'v1', new_status: 'APPROVED' },
+      { version_id: 'v2', new_status: 'APPROVED' },
+    ]);
+    expect(result.skipped).toEqual([]);
+    expect(reviewAction.create).toHaveBeenCalledTimes(2);
+    const events = outbox.emitInTx.mock.calls.map(
+      (call) => (call[1] as { eventType: string }).eventType,
+    );
+    // One review.approved event per applied version — same trail as singles.
+    expect(events.filter((event) => event === 'review.approved')).toHaveLength(2);
+  });
+
+  it('skips decided and missing versions with per-id reasons instead of failing', async () => {
+    const { service, creativeVersion, client } = makeDeps();
+    creativeVersion.findUnique.mockImplementation((args: { where: { id: string } }) => {
+      if (args.where.id === 'v1') return Promise.resolve(versionRow);
+      if (args.where.id === 'v2') return Promise.resolve(approvedRow);
+      return Promise.resolve(null);
+    });
+    creativeVersion.update.mockResolvedValue({ ...versionRow, status: 'APPROVED' });
+    client.creativeVersion.findUniqueOrThrow.mockResolvedValue({
+      ...versionRow,
+      status: 'APPROVED',
+      actions: [],
+    });
+
+    const result = await service.bulkAction(
+      { action: 'APPROVE', version_ids: ['v1', 'v2', 'v3'] },
+      'reviewer1',
+    );
+
+    expect(result.applied).toEqual([{ version_id: 'v1', new_status: 'APPROVED' }]);
+    expect(result.skipped).toEqual(
+      ['v2', 'v3'].map((version_id) => ({ version_id, reason: expect.any(String) })),
+    );
+    expect(result.skipped.find((row) => row.version_id === 'v2')?.reason).toMatch(
+      /already APPROVED/,
+    );
+    expect(result.skipped.find((row) => row.version_id === 'v3')?.reason).toMatch(/not found/);
+  });
+
+  it('does not cascade advert revocations for skipped versions', async () => {
+    const { service, creativeVersion, client, advert } = makeDeps();
+    // Only v1 is applicable; v2 is already decided.
+    creativeVersion.findUnique.mockImplementation((args: { where: { id: string } }) =>
+      Promise.resolve(args.where.id === 'v1' ? versionRow : approvedRow),
+    );
+    creativeVersion.update.mockResolvedValue({ ...versionRow, status: 'APPROVED' });
+    client.creativeVersion.findUniqueOrThrow.mockResolvedValue({
+      ...versionRow,
+      status: 'APPROVED',
+      actions: [],
+    });
+
+    await service.bulkAction({ action: 'APPROVE', version_ids: ['v1', 'v2'] }, 'reviewer1');
+
+    expect(advert.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('cascades advert revocations once per applied REJECT', async () => {
+    const { service, creativeVersion, client, advert, outbox } = makeDeps();
+    creativeVersion.findUnique.mockImplementation((args: { where: { id: string } }) =>
+      Promise.resolve({ ...versionRow, id: args.where.id }),
+    );
+    creativeVersion.update.mockResolvedValue({ ...versionRow, status: 'REJECTED' });
+    advert.findMany.mockResolvedValue([{ id: 'a1' }]);
+    client.creativeVersion.findUniqueOrThrow.mockResolvedValue({
+      ...versionRow,
+      status: 'REJECTED',
+      actions: [],
+    });
+
+    const result = await service.bulkAction(
+      {
+        action: 'REJECT',
+        reason: 'NON_COMPLIANT',
+        version_ids: ['v1', 'v2'],
+      },
+      'reviewer1',
+    );
+
+    expect(result.applied).toHaveLength(2);
+    expect(advert.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['a1'] } },
+      data: { status: 'REVOKED' },
+    });
+    expect(advert.updateMany).toHaveBeenCalledTimes(2);
+    const events = outbox.emitInTx.mock.calls.map(
+      (call) => (call[1] as { eventType: string }).eventType,
+    );
+    expect(events.filter((event) => event === 'review.rejected')).toHaveLength(2);
   });
 });
 

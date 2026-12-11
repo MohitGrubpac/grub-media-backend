@@ -3,6 +3,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -12,7 +14,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { ResponseMessage } from '../../../common/decorators/response-message.decorator';
 import { SkipResponseWrap } from '../../../common/decorators/skip-response-wrap.decorator';
@@ -26,6 +28,7 @@ import { AdvertListQueryDto } from '../dto/advert-list-query.dto';
 import { AdvertBrandGroupDto, AdvertResponseDto } from '../dto/advert-response.dto';
 import { AdvertSearchQueryDto } from '../dto/advert-search-query.dto';
 import { AdvertStatusDto } from '../dto/advert-status.dto';
+import { AdvertBulkStatusDto } from '../dto/advert-bulk-status.dto';
 import type {
   AdvertImageSearchResult,
   AdvertSearchResult,
@@ -52,11 +55,14 @@ export class AdvertController {
     return this.advertService.searchByRadius({ ...query, actor_id: user.id });
   }
 
-  /** 7-day revisit window: this operator's recent searches, newest first. */
+  /**
+   * 7-day revisit window, newest first. Admins see every operator's searches;
+   * employees see their own.
+   */
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.EMPLOYEE)
   @Get('searches/recent')
   recentSearches(@CurrentUser() user: AuthUser): Promise<RecentAdvertSearch[]> {
-    return this.advertService.listRecentSearches(user.id);
+    return this.advertService.listRecentSearches(user.id, user.role);
   }
 
   /**
@@ -93,11 +99,12 @@ export class AdvertController {
   @Get()
   findAll(
     @Query() query: AdvertListQueryDto,
+    @CurrentUser() user: AuthUser,
   ): Promise<
     | { items: AdvertResponseDto[]; meta: StandardMeta }
     | { items: AdvertBrandGroupDto[]; meta: StandardMeta }
   > {
-    return this.advertService.findAll(query);
+    return this.advertService.findAll(query, user.id);
   }
 
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.EMPLOYEE)
@@ -115,9 +122,12 @@ export class AdvertController {
         row.status,
         row.address,
         row.location,
-        row.radius_km,
+        row.radius_m,
         row.start_date.toISOString(),
         row.end_date.toISOString(),
+        row.time_slot_start,
+        row.time_slot_end,
+        row.time_range,
         row.city,
         row.zone,
       ]
@@ -132,10 +142,37 @@ export class AdvertController {
       })
       .send(
         [
-          'id,version_id,creative,brand,status,address,location,radius_km,start_date,end_date,city,zone',
+          'id,version_id,creative,brand,status,address,location,radius_m,start_date,end_date,time_slot_start,time_slot_end,time_range,city,zone',
           ...lines,
         ].join('\n'),
       );
+  }
+
+  /**
+   * Multi-select compliance status change: one call instead of N ×
+   * PATCH /:id/status. Same optimistic-lock / flight-window rules per advert;
+   * adverts that cannot accept the status are skipped with a reason.
+   */
+  // Future permission: 'advert:revoke'.
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @Patch('bulk-status')
+  @ApiOperation({ summary: 'Apply one status to a selection of adverts in one call' })
+  @ResponseMessage('Bulk advert status applied')
+  bulkStatus(
+    @Body() dto: AdvertBulkStatusDto,
+    @CurrentUser() user: AuthUser,
+  ): Promise<{
+    applied: { advert_id: string; status: string }[];
+    skipped: { advert_id: string; reason: string }[];
+  }> {
+    return this.advertService.bulkStatus(
+      dto.ids,
+      dto.status,
+      user.id,
+      dto.expected_status,
+      dto.reason,
+    );
   }
 
   /** Government compliance status change (pause/revoke via the govt matrix). */

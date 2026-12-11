@@ -1,0 +1,2 @@
+-- Intentionally a no-op. Production uses the UserRole enum on User.role; the
+-- Role-table experiment is reverted by 20261027000200_fix_role_schema_drift.

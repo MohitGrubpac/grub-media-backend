@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
-import { IsOptional, IsString, Length, ValidateNested } from 'class-validator';
+import { IsInt, IsOptional, IsString, Length, Min, ValidateNested } from 'class-validator';
 import { CreativeScheduleInputDto } from './creative-schedule.dto';
 
 export class InitialVersionDto {
@@ -19,6 +19,13 @@ export class InitialVersionDto {
   @IsString()
   @Length(1, 200)
   media_name?: string;
+
+  @ApiPropertyOptional({ description: 'Uploaded file size in bytes', minimum: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  file_size_bytes?: number;
 
   @ApiPropertyOptional({
     description: 'Optional reviewer notes attached to the upload',
@@ -42,7 +49,8 @@ export class CreateCreativeDto {
   creative_name!: string;
 
   @ApiPropertyOptional({
-    description: 'Optional external reference for reconciliation',
+    description:
+      'Optional external reference for reconciliation. Unique per brand: repeating a create with the same ref returns the existing creative instead of creating a duplicate.',
     maxLength: 100,
   })
   @IsOptional()

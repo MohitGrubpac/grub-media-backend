@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -71,9 +72,10 @@ function resolveOrderBy(
 }
 
 /**
- * Regulatory document library (REQUIREMENTS.md §3.3). Active docs are archived
- * (soft delete) so past review decisions keep their justifications; archived
- * docs can be restored in bulk or permanently deleted when unlinked.
+ * Regulatory document library (REQUIREMENTS.md §3.3). Documents can be archived
+ * (soft delete) for a reversible hidden state, or permanently deleted when the
+ * user explicitly chooses Delete. Permanent deletion stays blocked while a doc
+ * justifies a review decision so audit history is kept.
  * Reviewers link documents to creative versions to justify rejections.
  */
 @Injectable()
@@ -327,6 +329,32 @@ export class ReferenceService {
     return this.toResponse(doc);
   }
 
+  /**
+   * Archives an explicit selection at once (documents tab multi-select):
+   * the counterpart of bulk-restore, replacing N × DELETE /:id with one call.
+   * Already-archived and missing ids are simply excluded from the write and
+   * reflected in the returned counts (no batch failure), and the whole
+   * selection commits in ONE transaction with a single bulk event.
+   */
+  async bulkArchive(ids: string[]): Promise<{ archived: number }> {
+    if (!ids.length) throw new BadRequestException('ids must not be empty');
+    const result = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.referenceDoc.updateMany({
+        where: { id: { in: ids }, isArchived: false },
+        data: { isArchived: true, archivedOn: new Date() },
+      });
+      await this.outbox.emitInTx(tx, {
+        eventType: EventTypes.referenceBulkArchived,
+        entityType: 'ReferenceDoc',
+        entityId: 'bulk',
+        key: 'bulk',
+        payload: { doc_ids: ids, archived: updated.count },
+      });
+      return updated;
+    });
+    return { archived: result.count };
+  }
+
   /** Unarchives an explicit selection at once (archived tab multi-select). */
   async bulkRestore(ids: string[]): Promise<{ restored: number }> {
     if (!ids.length) throw new BadRequestException('ids must not be empty');
@@ -374,20 +402,14 @@ export class ReferenceService {
   }
 
   /**
-   * Permanent delete from the archived list. Blocked while the doc justifies
-   * a review decision (CreativeReference exists) so audit history is kept.
+   * Permanently deletes a document whether it is active or archived. Blocked
+   * while the doc justifies a review decision (CreativeReference exists) so
+   * audit history is kept.
    */
   async hardDelete(id: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       const existing = await tx.referenceDoc.findUnique({ where: { id } });
       if (!existing) throw new NotFoundException(`Reference document ${id} not found`);
-      // Permanent deletes run from the archived list only — archive first so
-      // active library docs cannot be destroyed in one call.
-      if (!existing.isArchived) {
-        throw new ConflictException(
-          `Reference document ${id} must be archived before permanent deletion`,
-        );
-      }
       const links = await tx.creativeReference.count({ where: { docId: id } });
       if (links > 0) {
         throw new ConflictException(
@@ -403,6 +425,34 @@ export class ReferenceService {
         payload: { doc_id: id, title: existing.title },
       });
     });
+  }
+
+  /**
+   * Multi-select permanent delete from either tab: replaces N ×
+   * DELETE /:id/permanent with one request. Every id is applied through the
+   * standard single-doc path — identical guard (refusal while the doc justifies
+   * review decisions) — and rows that fail are skipped with a per-id reason
+   * instead of failing the batch.
+   */
+  async bulkHardDelete(
+    ids: string[],
+  ): Promise<{ deleted: number; skipped: { id: string; reason: string }[] }> {
+    if (!ids.length) throw new BadRequestException('ids must not be empty');
+    const skipped: { id: string; reason: string }[] = [];
+    let deleted = 0;
+    for (const id of [...new Set(ids)]) {
+      try {
+        await this.hardDelete(id);
+        deleted += 1;
+      } catch (error) {
+        skipped.push({
+          id,
+          reason:
+            error instanceof HttpException ? error.message : 'unexpected error deleting the doc',
+        });
+      }
+    }
+    return { deleted, skipped };
   }
 
   private requireTrimmed(value: string, field: string): string {

@@ -11,6 +11,8 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// The three system role names. Production stores this enum directly on
+// User.role; the API contract exposes the same names.
 enum UserRole {
   SUPER_ADMIN
   ADMIN
@@ -48,10 +50,8 @@ model User {
   organization        Organization?             @relation(fields: [organizationId], references: [id], onDelete: SetNull)
   jurisdiction        String?
   joiningDate         DateTime?
-  // Matches init migration + prod (role is the UserRole enum in both).
-  // An older Neon environment had a same-named legacy composite type that
-  // forbade the enum there — if that environment is ever revived, this field
-  // needs a tested migration first, not a bare type swap.
+  // Matches the init migration and production: the role name is stored as an
+  // enum on the user row.
   role                UserRole                  @default(EMPLOYEE)
   status              UserStatus                @default(ACTIVE)
   tokenVersion        Int                       @default(0)
@@ -218,6 +218,7 @@ model Brand {
   contactEmail     String?    @map("contact_email")
   logoUrl          String?
   address          String?
+  parentCompany    String?    @map("parent_company")
   isActive         Boolean    @default(true) @map("is_active")
   autoApprove      Boolean    @default(false) @map("auto_approve")
   isFlagged        Boolean    @default(false)
@@ -283,6 +284,9 @@ model Creative {
   lastViewedAt       DateTime?
   versions           CreativeVersion[]
 
+  // A brand's external ref is the creative's stable identity across retries
+  // and reconciliation. NULLs stay unconstrained (creatives without a ref).
+  @@unique([brandId, externalRefId], map: "Creative_brandId_externalRefId_key")
   @@index([brandId])
 }
 
@@ -294,6 +298,7 @@ model CreativeVersion {
   mediaUrl          String              @map("media_url")
   mediaType         String              @map("media_type")
   mediaName         String?             @map("media_name")
+  fileSizeBytes     Int?                @map("file_size_bytes")
   status            ReviewStatus        @default(PENDING)
   createdBy         String              @map("created_by")
   upstreamVersionId String?             @unique @map("upstream_version_id")
@@ -317,6 +322,7 @@ model ReviewAction {
   actorId   String          @map("actor_id")
   action    ActionType
   comments  String?
+  reason    String?
   createdAt DateTime        @default(now()) @map("created_at")
 
   @@index([versionId])
@@ -376,10 +382,12 @@ model Advert {
   version          CreativeVersion                      @relation(fields: [versionId], references: [id], onDelete: Cascade)
   location         Unsupported("geometry(Point, 4326)")
   addressText      String?                              @map("address_text")
-  radiusKm         Float?                               @map("radius_km")
+  radiusM          Float?                               @map("radius_m")
   status           AdvertStatus                         @default(SCHEDULED)
   startDate        DateTime                             @map("start_date")
   endDate          DateTime                             @map("end_date")
+  timeSlotStart    String?                              @map("time_slot_start")
+  timeSlotEnd      String?                              @map("time_slot_end")
   imageHash        String?                              @map("image_hash")
   upstreamAdvertId String?                              @unique @map("upstream_advert_id")
   cityName         String?                              @map("city_name")
@@ -388,6 +396,7 @@ model Advert {
 
   @@index([versionId])
   @@index([status])
+  @@index([timeSlotStart, timeSlotEnd])
 }
 
 // ---------------------------------------------------------------------------
@@ -511,4 +520,45 @@ model ActivityLog {
   // Legacy "ActivityLog" table belongs to the sibling backend (different
   // shape); govt audit rows live in GovActivityLog.
   @@map("GovActivityLog")
+}
+
+model Log {
+  id         Int          @id @default(autoincrement())
+  typeEnum   LogType
+  categoryId Int?
+  /// Denormalized action name, e.g. 'Login', 'Create Employee'.
+  actionName String?
+  actionText String?
+  userId     String?
+  empId      String?
+  oldDetail  String?
+  newDetail  String?
+  createdAt  DateTime     @default(now())
+  category   LogCategory? @relation(fields: [categoryId], references: [id])
+
+  @@index([typeEnum, createdAt], map: "idx_type_date")
+  @@index([categoryId], map: "idx_category")
+  @@index([typeEnum, actionName], map: "idx_type_action")
+  @@index([userId], map: "idx_user")
+  @@index([typeEnum, categoryId, createdAt], map: "idx_type_cat_date")
+  @@map("log")
+}
+
+model LogCategory {
+  id       Int     @id @default(autoincrement())
+  typeEnum LogType
+  name     String
+  /// S3 object key/path — never the binary.
+  image    String?
+  logs     Log[]
+
+  @@unique([name, typeEnum], map: "uk_name_type")
+  @@index([typeEnum], map: "idx_log_type")
+  @@map("log_categories")
+}
+
+enum LogType {
+  SYSTEM
+  ACTIVITY
+  EMPLOYEE
 }
